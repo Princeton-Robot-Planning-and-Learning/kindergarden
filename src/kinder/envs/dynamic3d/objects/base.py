@@ -184,6 +184,26 @@ class Region:
             # Restore original env
             self.env = original_env
 
+    def distance_to_point(
+        self,
+        position: NDArray[np.float32],
+        env: MujocoEnv | None = None,
+    ) -> float:
+        """Distance from a position to this region's bounding box (0 inside).
+
+        Uses the same world-frame bounding box as ``check_in_region``.
+        """
+        original_env = self.env
+        if env is not None:
+            self.env = env
+        try:
+            bbox = np.asarray(self.bbox, dtype=np.float64)
+        finally:
+            self.env = original_env
+        point = np.asarray(position, dtype=np.float64)
+        gap = np.maximum(np.maximum(bbox[:3] - point, point - bbox[3:]), 0.0)
+        return float(np.linalg.norm(gap))
+
     def visualize_region(self) -> None:
         """Visualize this region (site already created, nothing to do)."""
         # Visualization is handled at creation time via site element

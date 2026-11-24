@@ -128,7 +128,9 @@ Facts about all batch environments:
   `array.numpy()` for a NumPy copy, or `warp.to_torch(array)` for a torch tensor
   with no copy. `step` accepts Warp arrays, NumPy arrays, and torch tensors.
 - `terminated` is true when the goal of the task is reached. `truncated` is true
-  after `horizon` steps. The reward is -1 at each step.
+  after `horizon` steps. The reward is that of the CPU environment: -1 at each
+  step, plus +1 for each goal predicate that holds, and up to +0.5 for an object
+  within 10 cm of its goal region (`tidybot_rewards.goal_predicate_reward`).
 - All worlds use one compiled model. The fixtures have the same poses in all worlds.
   Each world has its own start poses of the objects and the robot.
 - `reset()` puts world `i` into start state `i`, so a full reset always gives the same
@@ -275,7 +277,8 @@ also compiles its kernels, which takes more time.
 - **One fixture layout for each batch.** The CPU environment samples the fixture
   poses again at each reset. A batch environment samples them one time, with its
   seed. For more layouts, make more batch environments with different seeds.
-- **The reward is -1 at each step** for all tasks. The goal check has the predicates
+- **The reward is the same for all tasks**: -1 at each step plus the goal reward of
+  `tidybot_rewards.goal_predicate_reward`. The goal check has the predicates
   `on`, `in`, and `balanced`, which are all predicates of the current task files.
 - **No control schedule.** `TidyBot3DEnv.step` also accepts a schedule of actions
   within one control step. The batch environment accepts one action for each step.

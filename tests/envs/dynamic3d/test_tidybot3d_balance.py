@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 from numpy.typing import NDArray
 from relational_structs import Object, ObjectCentricState
 from scipy.spatial.transform import Rotation
@@ -370,15 +371,17 @@ def test_tidybot3d_balance_unbalanced_blocks_creates_tilt():
 
 
 def test_tidybot3d_balance_reward_negative_per_timestep():
-    """Test that the reward is negative per timestep (base reward)."""
+    """Test that the reward is -1 per timestep plus the goal reward."""
     env = _get_balance_env()
     env.reset()
 
     action = env.action_space.sample()
     _, reward, _, _, _ = env.step(action)
 
-    # Base reward should be -0.01 per timestep (from TidyBotRewardCalculator)
-    assert reward < 0, "Reward should be negative per timestep"
+    # -1 per timestep (TidyBotRewardCalculator), plus +1 for each goal predicate
+    # that holds (a balanced seesaw too) and a part for objects near their region.
+    assert reward == pytest.approx(-1.0 + env.goal_reward())
+    assert reward < env.goal_reward()
 
     env.close()
 

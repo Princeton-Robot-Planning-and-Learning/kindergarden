@@ -135,7 +135,8 @@ Facts about the batch environment:
   `array.numpy()` for a NumPy copy, or `warp.to_torch(array)` for a torch tensor
   with no copy.
 - `terminated` is true when the goal of the task is reached. `info["fallen"]` is true
-  when the robot base is below 0.3 m. The reward is -1 at each step.
+  when the robot base is below 0.3 m. The reward is that of the CPU environment:
+  -1 at each step plus the goal reward (`tidybot_rewards.goal_predicate_reward`).
 - Measured speed on one RTX 5090 with MuJoCo 4.0.1, in control steps for each second:
   255,000 (`SproutPickPlace3D-o1`, 4096 worlds), 129,000 (`SproutShelf3D-o8`, 2048
   worlds), 53,000 (`SproutScoopPour3D-o10`, 1024 worlds).
@@ -289,8 +290,9 @@ objects, goal regions, and buffer sizes for MuJoCo Warp).
 - **Not in the cloud CI.** See [To do](#to-do).
 - **A different MuJoCo.** The Sprout environments need the Warp requirements file
   (MuJoCo 4). The base install (MuJoCo 3.3) cannot run `Sprout3DBatchEnv`.
-- **The batch environment is not a Gymnasium environment**, and its reward is -1 at
-  each step for all tasks. Its goal check has the predicates `on`, `in`, and
+- **The batch environment is not a Gymnasium environment.** Its reward is that of
+  the CPU environment (-1 at each step plus the goal reward). Its goal check has
+  the predicates `on`, `in`, and
   `balanced`.
 - **Only 2 of 11 families have an attempt.** See
   [Task attempts](#task-attempts-with-trained-policies).

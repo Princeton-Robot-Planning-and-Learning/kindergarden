@@ -140,14 +140,20 @@ def test_goal_check_matches_single_env(pick_place_env):
     _, reward, terminated, truncated, info = env.step(env.default_action())
     terminated = terminated.numpy()
     assert terminated.tolist() == [world % 2 == 0 for world in range(NUM_WORLDS)]
-    assert np.all(reward.numpy() == -1.0)
     assert not truncated.numpy().any()
     assert not info
 
+    # The reward is -1 plus the goal reward: +1 in the worlds with the cube in
+    # its goal region.
+    reward = reward.numpy()
     object_centric_env = env._object_centric_env
     for world in range(NUM_WORLDS):
         object_centric_env.set_state(env.get_object_centric_state(world))
         assert object_centric_env._check_goals() == terminated[world]
+        expected = -1.0 + object_centric_env.goal_reward()
+        assert reward[world] == pytest.approx(expected, abs=2e-3)
+        if world % 2 == 0:
+            assert reward[world] == pytest.approx(0.0)
 
 
 def test_masked_reset(pick_place_env):

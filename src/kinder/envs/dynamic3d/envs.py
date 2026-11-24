@@ -58,7 +58,11 @@ from kinder.envs.dynamic3d.sprout_render import (
     SproutFilamentRenderer,
     filament_available,
 )
-from kinder.envs.dynamic3d.tidybot_rewards import create_reward_calculator
+from kinder.envs.dynamic3d.tidybot_rewards import (
+    GOAL_REWARD_DESCRIPTION,
+    create_reward_calculator,
+    goal_predicate_reward,
+)
 from kinder.envs.dynamic3d.utils import (
     compute_camera_euler,
     convert_yaw_to_quaternion,
@@ -245,6 +249,11 @@ class ObjectCentricRobotEnv(ObjectCentricDynamic3DRobotEnv[TidyBot3DConfig]):
 
         # Store current state
         self._current_state: ObjectCentricState | None = None
+        # (state, result) of _evaluate_goal_predicates for the current state.
+        self._goal_evaluation_cache: (
+            tuple[ObjectCentricState, tuple[str, list[tuple[bool, float | None]]]]
+            | None
+        ) = None
 
     def _merge_configs(
         self, base_config: dict[str, Any], update_config: dict[str, Any]
@@ -1173,37 +1182,38 @@ class ObjectCentricRobotEnv(ObjectCentricDynamic3DRobotEnv[TidyBot3DConfig]):
 
         return self._get_current_state(), reward, terminated, truncated, {}
 
-    def _check_goals(self) -> bool:
-        """Check if the goal has been achieved."""
+    def _evaluate_goal_predicates(
+        self,
+    ) -> tuple[str, list[tuple[bool, float | None]]]:
+        """Evaluate each goal predicate of the task.
+
+        Returns the conjunction ("and" or "or") and, for each predicate, whether it
+        holds and, for an "on"/"in" predicate, the distance in metres from its object
+        to the nearest box of its region (0 inside; None for other predicates). An
+        "on"/"in" predicate holds when that distance is 0: this is the test of
+        ``Region.check_in_region`` on the same boxes.
+
+        The reward and the goal check of one step use the same state, so the result
+        is kept for the current state object (each state change makes a new one).
+        """
+        key = self._current_state
+        cache = self._goal_evaluation_cache
+        if key is not None and cache is not None and cache[0] is key:
+            return cache[1]
         state = self._get_current_state()
 
         # Get all goal predicates, and determine if they should
         # be combined with "and" or "or"
         goal_predicates = self.task_config.get("goal_state", [])
-
-        if len(goal_predicates) == 0:
-            return False
-
-        if goal_predicates[0] == "or":
-            goal_conjunction = "or"
+        goal_conjunction = "and"
+        if goal_predicates and goal_predicates[0] in ("and", "or"):
+            goal_conjunction = goal_predicates[0]
             goal_predicates = goal_predicates[1:]
-        elif goal_predicates[0] == "and":
-            goal_conjunction = "and"
-            goal_predicates = goal_predicates[1:]
-        else:
-            goal_conjunction = "and"
 
-        # Evaluate each goal predicate
-        successes = []
+        results: list[tuple[bool, float | None]] = []
         for pred in goal_predicates:
             if pred[0] in ["on", "in"]:
                 # Treating "on" and "in" the same in predicate checking for now
-                if pred[0] == "in":
-                    print(
-                        "Warning: Found 'in' predicate for success check, "
-                        "which is not supported. Falling back to 'on' predicate."
-                    )
-
                 obj_name = pred[1]
                 region_name = pred[2]
                 obj = state.get_object_from_name(obj_name)
@@ -1230,34 +1240,29 @@ class ObjectCentricRobotEnv(ObjectCentricDynamic3DRobotEnv[TidyBot3DConfig]):
                     )
                 region_config = self.task_config["regions"][region_name]
 
-                if region_config["target"] == "ground":
-                    # Check pose directly on the ground in the world frame
+                # The ground, then fixtures, then objects
+                target = region_config["target"]
+                entity: Any
+                if target == "ground":
                     assert (
                         self._ground_fixture is not None
                     ), "Ground fixture not initialized"
-                    in_region = self._ground_fixture.check_in_region(
-                        position, region_name, self._robot_env
-                    )
+                    entity = self._ground_fixture
+                elif target in self._fixtures_dict:
+                    entity = self._fixtures_dict[target]
+                elif target in self._objects_dict:
+                    entity = self._objects_dict[target]
                 else:
-                    # Check first in fixtures, then in objects
-                    target = region_config["target"]
-                    entity: MujocoFixture | MujocoObject
-                    if target in self._fixtures_dict:
-                        entity = self._fixtures_dict[target]
-                        in_region = entity.check_in_region(
-                            position, region_name, self._robot_env
-                        )
-                    elif target in self._objects_dict:
-                        entity = self._objects_dict[target]
-                        in_region = entity.check_in_region(
-                            position, region_name, self._robot_env
-                        )
-                    else:
-                        raise ValueError(
-                            f"Target '{target}' not found in fixtures or objects"
-                        )
-
-                successes.append(in_region)
+                    raise ValueError(
+                        f"Target '{target}' not found in fixtures or objects"
+                    )
+                if region_name not in entity.region_objects:
+                    raise ValueError(f"Region '{region_name}' not found in '{target}'")
+                distance = min(
+                    region.distance_to_point(position, self._robot_env)
+                    for region in entity.region_objects[region_name]
+                )
+                results.append((distance == 0.0, distance))
             elif pred[0] == "balanced":
                 # Check if a seesaw object is balanced (beam is horizontal)
                 # Format: ["balanced", "seesaw_name", tolerance_degrees]
@@ -1276,22 +1281,45 @@ class ObjectCentricRobotEnv(ObjectCentricDynamic3DRobotEnv[TidyBot3DConfig]):
                         f"got {type(seesaw_obj).__name__}"
                     )
 
-                is_balanced = seesaw_obj.is_balanced(tolerance_degrees)
-                successes.append(is_balanced)
+                results.append((bool(seesaw_obj.is_balanced(tolerance_degrees)), None))
             else:
                 raise NotImplementedError(
                     f"Goal predicate {pred[0]} not implemented in _check_goals"
                 )
+        if key is not None:
+            self._goal_evaluation_cache = (key, (goal_conjunction, results))
+        return goal_conjunction, results
 
+    def _check_goals(self) -> bool:
+        """Check if the goal has been achieved."""
+        for pred in self.task_config.get("goal_state", []):
+            if isinstance(pred, list) and pred and pred[0] == "in":
+                # Treating "on" and "in" the same in predicate checking for now
+                print(
+                    "Warning: Found 'in' predicate for success check, "
+                    "which is not supported. Falling back to 'on' predicate."
+                )
+        goal_conjunction, results = self._evaluate_goal_predicates()
+        if not results:
+            return False
+        successes = [holds for holds, _ in results]
         if goal_conjunction == "and":
             return all(successes)
         if goal_conjunction == "or":
             return any(successes)
         raise ValueError(f"Unknown goal conjunction: {goal_conjunction}")
 
+    def goal_reward(self) -> float:
+        """The goal part of the reward: the sum over the goal predicates.
+
+        See ``goal_predicate_reward`` in tidybot_rewards.py.
+        """
+        _, results = self._evaluate_goal_predicates()
+        return sum(goal_predicate_reward(holds, dist) for holds, dist in results)
+
     def reward(self, obs: dict[str, Any]) -> float:
-        """Calculate reward based on task completion."""
-        return self._reward_calculator.calculate_reward(obs)
+        """Calculate reward: -1 for each step plus the goal reward."""
+        return self._reward_calculator.calculate_reward(obs) + self.goal_reward()
 
     def _is_terminated(self, obs: dict[str, Any]) -> bool:
         """Check if episode should terminate."""
@@ -1527,8 +1555,7 @@ The robot can control:
 
     def _create_obs_markdown_description(self) -> str:
         """Create observation space description."""
-        return\
-               """Observation includes:
+        return """Observation includes:
 - Robot state: base pose, arm position/orientation, gripper state
 - Object states: positions and orientations of all objects
 - Camera images: RGB images from base and wrist cameras
@@ -1537,8 +1564,7 @@ The robot can control:
 
     def _create_action_markdown_description(self) -> str:
         """Create action space description."""
-        return\
-               """Actions control:
+        return """Actions control:
 - base_pose: [x, y, theta] - Mobile base position and orientation
 - arm_pos: [x, y, z] - End effector position in world coordinates
 - arm_quat: [x, y, z, w] - End effector orientation as quaternion
@@ -1547,34 +1573,11 @@ The robot can control:
 
     def _create_reward_markdown_description(self) -> str:
         """Create reward description."""
-        env = self._object_centric_env
-        assert isinstance(env, ObjectCentricRobotEnv)
-        if env.scene_type == "ground":
-            return (
-                "The primary reward is for successfully placing objects at their "
-                "target locations.\n"
-                "- A reward of +1.0 is given for each object placed within a 5cm "
-                "tolerance of its target.\n"
-                "- A smaller positive reward is given for objects within a 10cm "
-                "tolerance to guide the robot.\n"
-                "- A small negative reward (-0.01) is applied at each timestep to "
-                "encourage efficiency.\n"
-                "The episode terminates when all objects are placed at their "
-                "respective targets.\n"
-            )
-        return\
-               """Reward function depends on the specific task:
-- Object stacking: Reward for successfully stacking objects
-- Drawer/cabinet tasks: Reward for opening/closing and placing objects
-- General manipulation: Reward for successful pick-and-place operations
-
-Currently returns a small negative reward (-0.01) per timestep to encourage exploration.
-"""
+        return GOAL_REWARD_DESCRIPTION
 
     def _create_references_markdown_description(self) -> str:
         """Create references description."""
-        return\
-               """TidyBot++: An Open-Source Holonomic Mobile Manipulator.
+        return """TidyBot++: An Open-Source Holonomic Mobile Manipulator.
 
                for Robot Learning
                - Jimmy Wu, William Chong, Robert Holmberg, Aaditya Prasad, Yihuai Gao,
@@ -1677,8 +1680,7 @@ The robot can control:
 
     def _create_obs_markdown_description(self) -> str:
         """Create observation space description."""
-        return\
-               """Observation includes:
+        return """Observation includes:
 - Robot state: base pose, arm position/orientation, gripper state
 - Object states: positions and orientations of all objects
 - Camera images: RGB images from base and wrist cameras
@@ -1687,8 +1689,7 @@ The robot can control:
 
     def _create_action_markdown_description(self) -> str:
         """Create action space description."""
-        return\
-               """Actions control:
+        return """Actions control:
 - base_pose: [x, y, theta] - Mobile base position and orientation
 - arm_pos: [x, y, z] - End effector position in world coordinates
 - arm_quat: [x, y, z, w] - End effector orientation as quaternion
@@ -1697,28 +1698,7 @@ The robot can control:
 
     def _create_reward_markdown_description(self) -> str:
         """Create reward description."""
-        env = self._object_centric_env
-        assert isinstance(env, ObjectCentricRobotEnv)
-        if env.scene_type == "ground":
-            return (
-                "The primary reward is for successfully placing objects at their "
-                "target locations.\n"
-                "- A reward of +1.0 is given for each object placed within a 5cm "
-                "tolerance of its target.\n"
-                "- A smaller positive reward is given for objects within a 10cm "
-                "tolerance to guide the robot.\n"
-                "- A small negative reward (-0.01) is applied at each timestep to "
-                "encourage efficiency.\n"
-                "The episode terminates when all objects are placed at their "
-                "respective targets.\n"
-            )
-        return """Reward function depends on the specific task:
-- Object stacking: Reward for successfully stacking objects
-- Drawer/cabinet tasks: Reward for opening/closing and placing objects
-- General manipulation: Reward for successful pick-and-place operations
-
-Currently returns a small negative reward (-0.01) per timestep to encourage exploration.
-"""
+        return GOAL_REWARD_DESCRIPTION
 
     def _create_references_markdown_description(self) -> str:
         """Create references description."""
@@ -1819,8 +1799,7 @@ The robot can control:
 
     def _create_obs_markdown_description(self) -> str:
         """Create observation space description."""
-        return\
-               """Observation includes:
+        return """Observation includes:
 - Robot state: base mount pose, arm joint positions/velocities, gripper state
 - Object states: positions and orientations of all objects
 - Camera images: RGB images from scene cameras
@@ -1828,25 +1807,18 @@ The robot can control:
 
     def _create_action_markdown_description(self) -> str:
         """Create action space description."""
-        return\
-               """Actions control:
+        return """Actions control:
 - arm_joints: 7 arm joint position targets (radians) or deltas
 - gripper_pos: [pos] - Gripper open/close position (0=open, 1=closed)
 """
 
     def _create_reward_markdown_description(self) -> str:
         """Create reward description."""
-        return (
-            "The task goal is defined by goal_state predicates in the task "
-            "config. A small negative reward (-0.01) is applied at each "
-            "timestep to encourage efficiency, and the episode terminates "
-            "when all goal predicates hold.\n"
-        )
+        return GOAL_REWARD_DESCRIPTION
 
     def _create_references_markdown_description(self) -> str:
         """Create references description."""
-        return\
-               """Franka FR3: https://franka.de/products/franka-research-3
+        return """Franka FR3: https://franka.de/products/franka-research-3
 Model: MuJoCo Menagerie (franka_fr3, robotiq_2f85 via TidyBot)
 https://github.com/google-deepmind/mujoco_menagerie
 """
@@ -2051,8 +2023,7 @@ The robot model is not distributed with this package. See
 
     def _create_obs_markdown_description(self) -> str:
         """Create observation space description."""
-        return\
-               """Observation includes:
+        return """Observation includes:
 - Robot state: floating base pose and velocity, joint positions and velocities
 - Object states: positions and orientations of all objects
 """
@@ -2067,11 +2038,9 @@ delay (by default 5 to 20 physics steps, as in the RL tasks).
 
     def _create_reward_markdown_description(self) -> str:
         """Create reward description."""
-        return\
-               """The reward is -1 for each step until the goal is reached."""
+        return GOAL_REWARD_DESCRIPTION
 
     def _create_references_markdown_description(self) -> str:
         """Create references description."""
-        return\
-               """Fauna Robotics Sprout: https://faunarobotics.com/
+        return """Fauna Robotics Sprout: https://faunarobotics.com/
 """

@@ -40,6 +40,16 @@ from relational_structs.spaces import ObjectCentricBoxSpace
 from kinder.core import ConstantObjectKinDEREnv
 from kinder.envs.dynamic3d.envs import ObjectCentricRobotEnv
 from kinder.envs.dynamic3d.object_types import MujocoDrawerObjectType
+from kinder.envs.dynamic3d.tidybot_rewards import (
+    GOAL_REWARD_INSIDE,
+    GOAL_REWARD_NEAR_DISTANCE,
+    GOAL_REWARD_NEAR_MAX,
+)
+
+# The goal reward of tidybot_rewards.goal_predicate_reward, as kernel constants.
+_GOAL_INSIDE = wp.constant(float(GOAL_REWARD_INSIDE))
+_GOAL_NEAR_MAX = wp.constant(float(GOAL_REWARD_NEAR_MAX))
+_GOAL_NEAR_DISTANCE = wp.constant(float(GOAL_REWARD_NEAR_DISTANCE))
 
 # Feature names of an object with a free joint, in the order of its qpos and qvel.
 _FREE_JOINT_POS_FEATURES = ["x", "y", "z", "qw", "qx", "qy", "qz"]
@@ -81,8 +91,9 @@ def _goal_kernel(
     num_predicates: int,
     require_all: int,
     success: wp.array(dtype=wp.bool),
+    goal_reward: wp.array(dtype=float),
 ):
-    """Check the goal predicates of each world.
+    """Check the goal predicates of each world, and compute its goal reward.
 
     An "on" predicate (kind 0) holds if the position of its object is inside the world-
     frame bounding box of one of the sites of its region. This is the check of
@@ -90,11 +101,17 @@ def _goal_kernel(
 
     A "balanced" predicate (kind 1) holds if the up axis of its body is near the world
     up axis. This is the check of ``GeneratedSeesaw.is_balanced``.
+
+    The goal reward is that of ``tidybot_rewards.goal_predicate_reward``: the
+    distance of an "on" predicate is from its object to the nearest box of its
+    region (0 inside).
     """
     world = wp.tid()
     num_true = int(0)
+    reward_sum = float(0.0)
     for p in range(num_predicates):
         holds = int(0)
+        nearest = float(1.0e9)
         if predicate_kind[p] == 1:
             if xmat[world, predicate_body_id[p]][2, 2] >= predicate_min_up[p]:
                 holds = 1
@@ -129,7 +146,18 @@ def _goal_kernel(
                     and wp.abs(offset[2]) <= extent[2]
                 ):
                     holds = 1
+                gap = wp.vec3(
+                    wp.max(wp.abs(offset[0]) - extent[0], 0.0),
+                    wp.max(wp.abs(offset[1]) - extent[1], 0.0),
+                    wp.max(wp.abs(offset[2]) - extent[2], 0.0),
+                )
+                nearest = wp.min(nearest, wp.length(gap))
         num_true += holds
+        if holds == 1:
+            reward_sum += _GOAL_INSIDE
+        elif predicate_kind[p] == 0 and nearest <= _GOAL_NEAR_DISTANCE:
+            reward_sum += _GOAL_NEAR_MAX * (1.0 - nearest / _GOAL_NEAR_DISTANCE)
+    goal_reward[world] = reward_sum
     if num_predicates == 0:
         success[world] = False
     elif require_all == 1:
@@ -141,6 +169,7 @@ def _goal_kernel(
 @wp.kernel
 def _episode_kernel(
     success: wp.array(dtype=wp.bool),
+    goal_reward: wp.array(dtype=float),
     horizon: int,
     step_count: wp.array(dtype=int),
     reward: wp.array(dtype=float),
@@ -150,7 +179,7 @@ def _episode_kernel(
     """Compute the reward and the end-of-episode flags of each world."""
     world = wp.tid()
     step_count[world] = step_count[world] + 1
-    reward[world] = -1.0
+    reward[world] = -1.0 + goal_reward[world]
     terminated[world] = success[world]
     truncated[world] = step_count[world] >= horizon
 
@@ -312,6 +341,7 @@ class Dynamic3DBatchEnv(abc.ABC):
         self._obs = wp.zeros((num_worlds, self.obs_dim), float, self.device)
         self._reward = wp.zeros(num_worlds, float, self.device)
         self._success = wp.zeros(num_worlds, wp.bool, self.device)
+        self._goal_reward = wp.zeros(num_worlds, float, self.device)
         self._terminated = wp.zeros(num_worlds, wp.bool, self.device)
         self._truncated = wp.zeros(num_worlds, wp.bool, self.device)
 
@@ -644,7 +674,7 @@ class Dynamic3DBatchEnv(abc.ABC):
                 self._num_predicates,
                 self._require_all,
             ],
-            outputs=[self._success],
+            outputs=[self._success, self._goal_reward],
             device=self.device,
         )
 
@@ -709,7 +739,7 @@ class Dynamic3DBatchEnv(abc.ABC):
         wp.launch(
             _episode_kernel,
             dim=self.num_worlds,
-            inputs=[self._success, self.horizon],
+            inputs=[self._success, self._goal_reward, self.horizon],
             outputs=[
                 self._step_count,
                 self._reward,
